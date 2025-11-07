@@ -13,6 +13,8 @@
 /* Function Prototypes */
 int main(void) __attribute__((used));
 void send_trigger_pulse(void);
+void ADC1_init(void);
+uint16_t ADC1_read(void);
 
 // USART2 definitions for serial output
 #define USART_TX_PIN 2  // PA2
@@ -26,6 +28,9 @@ void send_trigger_pulse(void);
 
 #define TRIG_PORT GPIOA
 #define TRIG_PIN 4 // PA4
+
+#define SPEED_PORT GPIOB
+#define SPEED_PIN 0 // PC0
 
 #define ENCODER_PIN 7 //PC7
 #define ENCODER_PORT GPIOC
@@ -52,8 +57,13 @@ volatile uint32_t pulse_width = 0;
 volatile uint8_t waiting_for_falling = 0;
 volatile uint8_t digitSelect = 0;
 int offsetDeg = 235;
-int min_pulse_width = 32; // minimum encoder pulse width in microseconds
-int max_pulse_width = 1076; // maximum encoder pulse width in microseconds
+
+int min_pulse_width = 1280; // minimum encoder pulse width in microseconds
+int max_pulse_width = 1720; // maximum encoder pulse width in microseconds
+int cw_pulse_width = 1400; //1450 for slower movement;
+int ccw_pulse_width = 1600; //1550 for slower movement;
+volatile bool PAUSE = false;
+volatile bool counter_clockwise = false;
 
 
 #define SERVO3_PIN 6 // PC6
@@ -119,14 +129,6 @@ void EXTI0_IRQHandler(void) {
 }
 
 
-void EXTI15_10_IRQHandler(void) {
-   if(EXTI->PR & (1 << BTN_PIN)) {  // Check pending bit for PC13
-       // Button press detected
-       displayCm = !displayCm; // Toggle display mode
-       EXTI->PR |= (1 << BTN_PIN);  // Clear pending bit
-   }
-}
-
 void trig_init(void) {
     RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN; // Enable GPIOA clock
     TRIG_PORT->MODER &= ~(3 << (TRIG_PIN * 2)); // Clear mode bits
@@ -149,6 +151,17 @@ void configure_button_interrupt(void) {
    NVIC_SetPriority(EXTI15_10_IRQn, 0); // Set priority (lower than TIM2 and TIM5)
 }
 
+void EXTI15_10_IRQHandler(void) {
+   if(EXTI->PR & (1 << BTN_PIN)) {  // Check pending bit for PC13
+     if (!PAUSE) {
+        PAUSE = true; // Pause sequencea
+    } else {
+        PAUSE = false; // Resume sequence
+        counter_clockwise = !counter_clockwise; 
+   }
+}
+}
+
 void configure_echo_interrupt(void) {
    RCC->AHB1ENR |= RCC_AHB1ENR_GPIOBEN; // Enable GPIOB clock
    RCC->APB2ENR |= RCC_APB2ENR_SYSCFGEN; // Enable system configuration controller clock
@@ -161,6 +174,18 @@ void configure_echo_interrupt(void) {
    NVIC_EnableIRQ(EXTI0_IRQn); // Enable EXTI0 interrupt in NVIC
    NVIC_SetPriority(EXTI0_IRQn, 1); // Set priority (lower than TIM2)
 }
+
+//void configure_speed_interrupt(void) {
+  // RCC->AHB1ENR |= RCC_AHB1ENR_GPIOBEN; // Enable GPIOB clock
+  // RCC->APB2ENR |= RCC_APB2ENR_SYSCFGEN; // Enable system configuration controller clock
+   //EXTI->IMR |= (1 << SPEED_PIN); // Unmask EXTI0
+   //EXTI->FTSR |= (1 << SPEED_PIN); // Trigger on falling edge
+   //SPEED_PORT->MODER &= ~(3 << (SPEED_PIN * 2)); // Set SPEED_PIN as input by clearing MODER bits
+   //SYSCFG->EXTICR[0] &= ~(0xF << (0 * 4)); // Clear EXTI0 bits
+   //SYSCFG->EXTICR[0] |= (1 << (0 * 4));    // Map EXTI0 to PB0
+   //NVIC_EnableIRQ(EXTI0_IRQn); // Enable EXTI0 interrupt in NVIC
+   //NVIC_SetPriority(EXTI0_IRQn, 1); // Set priority (lower than TIM2)
+//}
 
 void tim2_init(void) {
     RCC->APB1ENR |= RCC_APB1ENR_TIM2EN;
@@ -213,9 +238,9 @@ void TIM8_init (void){
 
 
    // Configure TIM8 for PWM output on CH1 (PC6)
-   TIM8->PSC = 15; // 16 MHz / 16 = 1 MHz timer clock (1us resolution)
-   TIM8->ARR = 19999; // Period for 50 Hz
-   TIM8->CCR1 = 1500; // Duty cycle (1.475 ms pulse width)
+   TIM8->PSC = 15; // 1 µs tick
+    TIM8->ARR = 19999; // 20 ms period = 50 Hz
+    TIM8->CCR1 = 1500; // pulse width (in µs)
    TIM8->CCMR1 &= ~(TIM_CCMR1_OC1M);
    TIM8->CCMR1 |= (6 << TIM_CCMR1_OC1M_Pos); // PWM mode 1
    TIM8->CCMR1 |= TIM_CCMR1_OC1PE; // Preload enable
@@ -277,11 +302,19 @@ void TIM3_IRQHandler(void) {
    }
 }
 
+void set_servo_angle(int angle) {
+   if (current_angle > angle) {
+       TIM8->CCR1 = ccw_pulse_width
+   } else {
+       TIM8->CCR1 = cw_pulse_width;
+   }
+}
+
 
 void set_servo_speed(int angle) {
    if (angle < 0) angle = 0;
    if (angle > 360) angle = 360;
-   int pulse_width = min_pulse_width + (angle * (max_pulse_width - min_pulse_width)) / 360;
+   int pulse_width = min_pulse_width + (max_pulse_width - min_pulse_width) / 360;
    TIM8->CCR1 = pulse_width;
 }
 
@@ -317,6 +350,25 @@ void send_serial_data(void) {
     uart2_send_string(buffer);
 }
 
+void ADC1_init(void) {
+   RCC->APB2ENR |= RCC_APB2ENR_ADC1EN; // Enable ADC1 clock
+   RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN; // Enable GPIOA clock
+
+   // Configure PA0 as analog input (ADC Channel 0)
+   GPIOA->MODER |= (3 << (0 * 2)); // Set PA0 to analog mode
+    GPIOA->PUPDR &= ~(3 << (0 * 2)); // No pull-up/pull-down
+
+   ADC1->SQR3 = 0; // First conversion in regular sequence is channel 0
+   ADC1->SMPR2 |= (3 << (0 * 3)); // Sample time for channel 0: 480 cycles
+   ADC1->CR2 |= ADC_CR2_ADON; // Enable ADC1
+}
+
+uint16_t ADC1_read(void) {
+    ADC1->CR2 |= ADC_CR2_SWSTART;        // Start conversion
+    while (!(ADC1->SR & ADC_SR_EOC));    // Wait for end of conversion
+    return ADC1->DR;                     // Return 0–4095 result
+}
+
 
 int main(void) {
    // Initialize all peripherals
@@ -329,13 +381,24 @@ int main(void) {
    trig_init();
    configure_echo_interrupt();
    TIM8_init();
+   ADC1_init();
+   ADC1_read();
 
    while(1) {
-        for (int i = 0; i <= 360; i += 10) {
-            set_servo_speed(i);
+    for (int i = 0; i <= 360; i += 10) {
+        if (PAUSE){
+            angle = i; 
+        }
+        if (counter_clockwise) {
             send_trigger_pulse();
+            set_servo_speed(i);
             send_serial_data();
-        
-     }
+        }
+        else {
+            send_trigger_pulse();
+            set_servo_speed(360 - i);
+            send_serial_data();
+        }
+    }
 }
 }
